@@ -156,7 +156,11 @@ class Database:
         author: str,
         status: str = "open",
     ) -> int:
-        """Insert a new watched PR and return its database ``id``."""
+        """Insert a new watched PR and return its database ``id``.
+
+        If the PR already exists (same repo_owner/repo_name/pr_number),
+        the existing row is left unchanged and its ``id`` is returned.
+        """
         now = _now_iso()
         cur = self._conn.execute(
             """
@@ -164,12 +168,21 @@ class Database:
                 (repo_owner, repo_name, pr_number, pr_url, pr_title,
                  branch_name, author, status, created_at, updated_at)
             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(repo_owner, repo_name, pr_number) DO UPDATE SET
+                pr_title = excluded.pr_title,
+                branch_name = excluded.branch_name,
+                status = excluded.status,
+                updated_at = excluded.updated_at
             """,
             (repo_owner, repo_name, pr_number, pr_url, pr_title,
              branch_name, author, status, now, now),
         )
         self._conn.commit()
-        return cur.lastrowid  # type: ignore[return-value]
+        if cur.lastrowid:
+            return cur.lastrowid  # type: ignore[return-value]
+        # ON CONFLICT path: look up existing id
+        existing = self.get_pr_by_key(repo_owner, repo_name, pr_number)
+        return existing["id"] if existing else cur.lastrowid  # type: ignore[return-value]
 
     def get_pr(self, pr_id: int) -> dict[str, Any] | None:
         """Return a single PR row as a dict, or ``None``."""

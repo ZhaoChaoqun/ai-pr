@@ -158,15 +158,29 @@ blocked_paths = ["*.env", "secrets/*"]
 
 
 @cli.command()
-@click.argument("pr_url")
+@click.argument("pr_url", required=False)
+@click.option("--all", "watch_all", is_flag=True, help="自动监控所有已配置仓库中你的 open PR")
 @click.pass_context
-def watch(ctx, pr_url):
-    """将 PR 加入监控"""
+def watch(ctx, pr_url, watch_all):
+    """将 PR 加入监控
+
+    用法：
+      ai-pr watch https://github.com/owner/repo/pull/123   监控单个 PR
+      ai-pr watch --all                                    自动监控所有 open PR
+    """
     from ai_pr.config import load_config
     from ai_pr.db import Database
 
+    if not pr_url and not watch_all:
+        console.print("[red]请指定 PR URL 或使用 --all 自动监控所有 open PR[/red]")
+        return
+
     config = load_config(ctx.obj.get("config_path"))
     db = Database()
+
+    if watch_all:
+        asyncio.run(_sync_all_prs(config, db))
+        return
 
     owner, repo, pr_number = _parse_pr_url(pr_url)
 
@@ -206,6 +220,42 @@ def watch(ctx, pr_url):
 
     asyncio.run(_do())
     console.print(f"[green]已添加监控:[/green] {pr_url}")
+
+
+async def _sync_all_prs(config, db):
+    """Fetch all open PRs authored by the configured gh_account for each repo."""
+    from ai_pr.github.client import GitHubClient
+
+    gh = GitHubClient()
+    total_added = 0
+
+    for repo_config in config.repos:
+        owner, repo_name = repo_config.name.split("/", 1)
+        await gh.switch_account(repo_config.gh_account)
+
+        console.print(f"[dim]Syncing {repo_config.name} (account: {repo_config.gh_account})...[/dim]")
+        prs = await gh.list_open_prs(owner, repo_name, repo_config.gh_account)
+
+        for pr in prs:
+            pr_number = pr["number"]
+            pr_url = pr.get("url", f"https://github.com/{repo_config.name}/pull/{pr_number}")
+            pr_title = pr.get("title", "")
+            branch = pr.get("headRefName", "")
+            author = pr.get("author", {}).get("login", "") if isinstance(pr.get("author"), dict) else ""
+
+            db.add_pr(
+                repo_owner=owner,
+                repo_name=repo_name,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                pr_title=pr_title,
+                branch_name=branch,
+                author=author,
+            )
+            total_added += 1
+            console.print(f"  [green]#{pr_number}[/green] {pr_title[:60]}")
+
+    console.print(f"\n[green]已同步 {total_added} 个 open PR[/green]")
 
 
 @cli.command("list")
@@ -429,8 +479,15 @@ def daemon_start(ctx, foreground):
         console.print(f"  Poll interval: {config.monitor.poll_interval}s")
         console.print(f"  Active hours: {config.monitor.active_hours}")
         console.print(f"  Repos: {', '.join(r.name for r in config.repos)}")
+
+        async def _start():
+            # 启动时自动同步所有 open PR
+            console.print("[dim]Syncing open PRs...[/dim]")
+            await _sync_all_prs(config, db)
+            await scheduler.run_forever()
+
         console.print("[dim]Press Ctrl+C to stop[/dim]")
-        asyncio.run(scheduler.run_forever())
+        asyncio.run(_start())
     else:
         console.print("[dim]Background daemon not yet implemented. Use --foreground.[/dim]")
 

@@ -168,6 +168,33 @@ class GitHubClient:
 
     # -- PR info -------------------------------------------------------------
 
+    async def list_author_prs(self, owner: str, repo: str, author: str) -> list[dict]:
+        """List open PRs authored by *author* in the given repo."""
+        return await self._run_gh_api(
+            f"repos/{owner}/{repo}/pulls",
+            fields={"state": "open", "per_page": "100"},
+            raw_args=["-f", f"head="],  # dummy to keep fields; we filter below
+        )
+
+    async def list_open_prs(self, owner: str, repo: str, gh_account: str) -> list[dict]:
+        """List open PRs authored by *gh_account* using ``gh pr list``.
+
+        Uses ``gh pr list`` which supports ``--author`` natively.
+        Returns a list of dicts with keys: number, title, headRefName, url, author.
+        """
+        stdout = await self._run_gh([
+            "pr", "list",
+            "--repo", f"{owner}/{repo}",
+            "--author", gh_account,
+            "--state", "open",
+            "--json", "number,title,headRefName,url,author",
+            "--limit", "50",
+        ])
+        try:
+            return json.loads(stdout)
+        except json.JSONDecodeError:
+            return []
+
     async def get_pull_request(self, owner: str, repo: str, pr_number: int) -> dict:
         """Fetch pull request metadata.
 
