@@ -8,6 +8,55 @@ from rich.table import Table
 console = Console()
 
 
+def _build_stack(config):
+    """Initialize all components and return (dispatcher, db, config)."""
+    from ai_pr.db import Database
+    from ai_pr.github.client import GitHubClient
+    from ai_pr.github.pr_monitor import PRMonitor
+    from ai_pr.github.merge import MergeEngine
+    from ai_pr.fixer.claude_code import ClaudeCodeExecutor
+    from ai_pr.fixer.git_manager import GitManager
+    from ai_pr.processor.router import CommentRouter
+    from ai_pr.processor.bot_handler import BotHandler
+    from ai_pr.processor.human_handler import HumanHandler
+    from ai_pr.notify.slack import SlackNotifier
+    from ai_pr.nudge.engine import NudgeEngine
+    from ai_pr.core.dispatcher import EventDispatcher
+
+    db = Database()
+    gh = GitHubClient()
+    claude = ClaudeCodeExecutor()
+    git_mgr = GitManager()
+
+    bot_handler = BotHandler(claude, db, gh, config.bot_reviewers)
+    human_handler = HumanHandler(claude, db, config.auto_fix)
+    known_bots = {b.name: {"type": b.type, "priority": b.priority} for b in config.bot_reviewers.known_bots}
+    router = CommentRouter(bot_handler, human_handler, known_bots)
+
+    pr_monitor = PRMonitor(gh, db, config)
+    merge_engine = MergeEngine(gh, db, config)
+
+    slack = SlackNotifier(
+        bot_token=config.notification.slack_bot_token or None,
+        webhook_url=config.notification.slack_webhook or None,
+    )
+    nudge_engine = NudgeEngine(slack=slack, db=db, config=config)
+
+    dispatcher = EventDispatcher(
+        pr_monitor=pr_monitor,
+        router=router,
+        claude_executor=claude,
+        git_manager=git_mgr,
+        gh_client=gh,
+        nudge_engine=nudge_engine,
+        merge_engine=merge_engine,
+        notification_service=slack,
+        db=db,
+        config=config,
+    )
+    return dispatcher, db, gh
+
+
 @click.group()
 @click.option("--config", "-c", default=None, help="配置文件路径")
 @click.pass_context
@@ -277,9 +326,54 @@ def nudge(ctx, pr_url):
 @click.pass_context
 def check(ctx, pr_url):
     """手动触发一次检查"""
-    console.print(f"[dim]Checking {pr_url}...[/dim]")
-    # 初始化所有组件并调用 dispatcher.process_pr()
-    # ... 完整集成
+    from ai_pr.config import load_config
+
+    config = load_config(ctx.obj.get("config_path"))
+    dispatcher, db, gh = _build_stack(config)
+
+    owner, repo, pr_number = _parse_pr_url(pr_url)
+
+    async def _do():
+        # 找到 repo config 并切换账户
+        repo_key = f"{owner}/{repo}"
+        for r in config.repos:
+            if r.name == repo_key:
+                await gh.switch_account(r.gh_account)
+                break
+
+        # 确保 PR 已在数据库中
+        pr = db.get_pr_by_key(owner, repo, pr_number)
+        if not pr:
+            console.print(f"[yellow]PR 未在监控列表中，先获取信息...[/yellow]")
+            pr_data = await gh.get_pull_request(owner, repo, pr_number)
+            pr_id = db.add_pr(
+                repo_owner=owner,
+                repo_name=repo,
+                pr_number=pr_number,
+                pr_url=pr_url,
+                pr_title=pr_data.get("title", ""),
+                branch_name=pr_data.get("head", {}).get("ref", ""),
+                author=pr_data.get("user", {}).get("login", ""),
+            )
+        else:
+            pr_id = pr["id"]
+
+        console.print(f"[dim]Checking {owner}/{repo}#{pr_number}...[/dim]")
+        await dispatcher.process_pr(pr_id)
+        console.print(f"[green]检查完成[/green]")
+
+        # 展示本次检查结果
+        comments = db.get_comments_for_pr(pr_id)
+        if comments:
+            fixed = len([c for c in comments if c["status"] == "fixed"])
+            pending = len([c for c in comments if c["status"] == "pending"])
+            escalated = len([c for c in comments if c["status"] == "escalated"])
+            failed = len([c for c in comments if c["status"] == "failed"])
+            console.print(f"  Comments: ✅ fixed={fixed}  ⏳ pending={pending}  ⚠️ escalated={escalated}  ❌ failed={failed}")
+        else:
+            console.print("  没有新的 review comments")
+
+    asyncio.run(_do())
 
 
 @cli.command()
@@ -314,14 +408,29 @@ def daemon():
 @click.pass_context
 def daemon_start(ctx, foreground):
     """启动守护进程"""
-    console.print("[green]Starting AI-PR daemon...[/green]")
+    from ai_pr.config import load_config
+    config = load_config(ctx.obj.get("config_path"))
+
     if foreground:
         from ai_pr.core.scheduler import TaskScheduler
-        from ai_pr.config import load_config
-        config = load_config(ctx.obj.get("config_path"))
-        # 初始化所有组件并启动 scheduler
-        # scheduler = TaskScheduler(...)
-        # asyncio.run(scheduler.run_forever())
+        from ai_pr.notify.digest import DigestEngine
+        from ai_pr.notify.email import EmailSender
+
+        dispatcher, db, gh = _build_stack(config)
+
+        email_sender = EmailSender(
+            host=config.digest.smtp_host,
+            port=config.digest.smtp_port,
+        ) if config.digest.smtp_host else None
+        digest_engine = DigestEngine(db=db, config=config, email_sender=email_sender)
+
+        scheduler = TaskScheduler(dispatcher, digest_engine, db, config)
+        console.print("[green]AI-PR daemon starting in foreground...[/green]")
+        console.print(f"  Poll interval: {config.monitor.poll_interval}s")
+        console.print(f"  Active hours: {config.monitor.active_hours}")
+        console.print(f"  Repos: {', '.join(r.name for r in config.repos)}")
+        console.print("[dim]Press Ctrl+C to stop[/dim]")
+        asyncio.run(scheduler.run_forever())
     else:
         console.print("[dim]Background daemon not yet implemented. Use --foreground.[/dim]")
 
